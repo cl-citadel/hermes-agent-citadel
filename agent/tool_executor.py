@@ -662,7 +662,8 @@ def _blocked_tool_result(agent, ref: _ToolCallRef, *, block_body: dict[str, Any]
 
 def _pre_tool_block(agent, ref: _ToolCallRef):
     """Run ``pre_tool_call`` plugin hooks; returns ``(block_message, final_args)`` with any
-    hook-modified args applied. Hook failures never block."""
+    hook-modified args applied. Hook failures never block unless the profile names a
+    ``pre_tool_call`` policy plugin (citadel-pre-tool-call-fail-closed-v1)."""
     try:
         from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
 
@@ -673,8 +674,12 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
             middleware_trace=list(ref.trace),
         )
         return block_msg, (ref.args if modified_args is None else modified_args)
-    except Exception:
-        return None, ref.args
+    except Exception as exc:
+        from hermes_cli.plugins_dispatch import pre_tool_call_failure_directive
+
+        directive = pre_tool_call_failure_directive(
+            ref.name, f"pre_tool_call dispatch raised {type(exc).__name__}")
+        return (directive["message"] if directive is not None else None), ref.args
 
 
 def _dispatch_authorized_once(
@@ -1670,6 +1675,15 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
     def _execute(next_args: dict) -> Any:
         import model_tools
 
+        runtime_route = {}
+        if function_name == "kanban_review_binding":
+            # Bind identity to the route that produced this tool call. A normal
+            # one-tool turn uses this sequential dispatcher, while batched calls
+            # use agent_runtime_helpers.invoke_tool.
+            runtime_route = {
+                "runtime_provider": str(getattr(agent, "provider", "") or ""),
+                "runtime_model": str(getattr(agent, "model", "") or ""),
+            }
         with model_tools.suppress_post_tool_call_hook():
             return model_tools.handle_function_call(
                 function_name,
@@ -1686,6 +1700,7 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
                 tool_request_middleware_trace=list(middleware_trace),
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                **runtime_route,
             )
 
     return _SequentialDispatch(

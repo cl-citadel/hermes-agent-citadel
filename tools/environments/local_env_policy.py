@@ -114,8 +114,12 @@ def _is_provider_env_blocklisted(name: str) -> bool:
 # be wrong (maintainer triage note on #76243: don't expose the key to unrelated shell commands).
 # ``_sanitize_subprocess_env`` is also consumed by search workers (e.g. the ddgs web-search subprocess), the
 # computer-use driver binary, and user-script runners (bang ``!`` commands, quick commands, cron scripts,
-# webhook-filter scripts), so those children receive the vars too — matching the approved background/PTY
-# scope. Every other surface stays sealed — execute_code scrubbing, :func:`hermes_subprocess_env` (browser /
+# webhook-filter scripts), plus the background/PTY spawn path (``ProcessRegistry._spawn_env``, pipe and PTY
+# children). On a routed turn (``serves_routed_profile`` — every multiplexed turn, the launch profile's own
+# included) those children follow own-signer-or-nothing (Refs #5800): inherited signer names strip first, in
+# every context, and only the served profile's own secret-scope material is overlaid (Buzz context only, fail
+# closed). A genuine single-profile launch turn keeps the legacy forward. Every other surface stays sealed —
+# execute_code scrubbing, :func:`hermes_subprocess_env` (browser /
 # TUI host / copilot-executor spawns), docker children, and ``env_passthrough`` registration (skills/config
 # still cannot register these names). The GHSA-rhgp-j443-p4rf seal is preserved because no registration path
 # is opened; this is a scrub-path exemption, not an allowlist addition. First-party matches use the merged

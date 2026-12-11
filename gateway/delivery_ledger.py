@@ -201,11 +201,14 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             owner_pid INTEGER,
             owner_started_at INTEGER,
             last_error TEXT,
-            adapter_profile TEXT
+            adapter_profile TEXT,
+            inbound_id TEXT
         )"""
     )
     if "adapter_profile" not in {row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")}:
         add_column_if_missing(conn, "delivery_obligations", "adapter_profile", "adapter_profile TEXT")
+    if "inbound_id" not in {row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")}:
+        add_column_if_missing(conn, "delivery_obligations", "inbound_id", "inbound_id TEXT")
 
 
 def _transaction():
@@ -268,18 +271,26 @@ def compute_obligation_id(session_key: str, message_ref: str, content: str) -> s
 
 
 def record_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
-                      thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None) -> None:
-    """Record a final response as owed to the platform (state='pending')."""
+                      thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
+                      inbound_id: Optional[str] = None) -> None:
+    """Record a final response as owed to the platform (state='pending').
+
+    ``inbound_id`` is the inbound message this turn answers (the ``message_ref``
+    the obligation id was computed from). It binds the outbound row to its
+    inbound so restart recovery can skip exactly the answered message; rows
+    without one (legacy rows, crash-adopted replies) never suppress a replay.
+    """
     now, (pid, started) = time.time(), _owner_stamp()
     with _DB_LOCK, _transaction() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO delivery_obligations
                (obligation_id, session_key, platform, chat_id, thread_id,
                 content, state, attempts, created_at, updated_at,
-                owner_pid, owner_started_at, adapter_profile)
-               VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)""",
+                owner_pid, owner_started_at, adapter_profile, inbound_id)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)""",
             (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
-             content, now, now, pid, started, str(adapter_profile).strip() if adapter_profile else "default"))
+             content, now, now, pid, started, str(adapter_profile).strip() if adapter_profile else "default",
+             str(inbound_id) if inbound_id else None))
         # Same transaction, same connection: the cron ledgers prune this way too
         # (cron/delivery_queue._prune_terminal_unlocked, cron/executions._prune_unlocked).
         _prune_unlocked(conn, now)
@@ -317,6 +328,34 @@ def mark_delivered(obligation_id: str) -> None:
 
 def mark_failed(obligation_id: str, error: str = "") -> None:
     _update_state(obligation_id, "failed", error=error)
+
+
+def delivered_for_inbound(platform: str, chat_id: str, inbound_id: str) -> bool:
+    """True when a delivered obligation row is bound to this exact inbound id.
+
+    Restart-recovery consult: an inbound message whose turn already produced a
+    delivered reply must not be redispatched (duplicate run after a crash
+    between ledger finalize and the adapter completion hook). The match is on
+    the inbound message's own identity: a delivered row for a DIFFERENT
+    inbound in the same chat never suppresses this one, and a legacy row
+    without an inbound id never suppresses anything (fail toward replay, not
+    toward silence). Read-only and best-effort: an empty store or any error
+    yields False, and the caller replays (at-least-once is the safe direction
+    for message loss).
+    """
+    if not inbound_id:
+        return False
+    try:
+        with _DB_LOCK, _transaction() as conn:
+            row = conn.execute(
+                """SELECT 1 FROM delivery_obligations
+                   WHERE platform = ? AND chat_id = ? AND state = 'delivered' AND inbound_id = ?
+                   LIMIT 1""",
+                (str(platform), str(chat_id), str(inbound_id)),
+            ).fetchone()
+    except Exception:
+        return False
+    return row is not None
 
 
 def release_runtime_claim(obligation_id: str, error: str = "") -> bool:

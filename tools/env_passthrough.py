@@ -41,14 +41,27 @@ def _is_hermes_provider_credential(name: str) -> bool:
     ``required_environment_variables`` must not override this — that was the
     GHSA-rhgp-j443-p4rf bypass (a skill registered ``OPENAI_API_KEY`` and received it
     in the ``execute_code`` child); non-Hermes keys (TENOR_API_KEY, …) stay
-    registerable. Fails closed when the blocklist cannot be imported."""
+    registerable. Fails closed when the blocklist cannot be imported.
+
+    First-party ``BUZZ_*`` platform names are refused as well (F105 round 2,
+    Refs #5800; marker: citadel-buzz-passthrough-refusal-f105): the signer
+    ``BUZZ_*_FILE`` paths are NOT provider-blocklisted, so a name-based refusal let a
+    skill register ``BUZZ_AUTH_TAG_FILE`` and the scope resolver
+    (``scoped_passthrough_additions``) tunneled the served profile's tag file into
+    every scrubbed child, ``execute_code`` included. The terminal carve-out already
+    supplies terminal children without registration, so refusing the whole
+    case-folded first-party prefix here opens no gap and ``BUZZ_*`` registration
+    stays refused."""
     try:
         from tools.environments.local_env_policy import (
-            _is_hermes_internal_secret, _is_provider_env_blocklisted)
+            _is_hermes_internal_secret, _is_provider_env_blocklisted,
+            _matches_terminal_first_party_prefix)
     except Exception as e:
         logger.warning(
             "env passthrough: provider credential blocklist import failed; "
             "failing closed and refusing passthrough registration for %r: %s", name, e)
+        return True
+    if _matches_terminal_first_party_prefix(name):
         return True
     # Case-folded membership too: the remote-exec env builder resolves each
     # registered name via os.getenv(), which is case-insensitive on Windows, so

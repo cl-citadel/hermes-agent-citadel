@@ -22,7 +22,8 @@ from tools.environments.base_output import _pipe_stdin
 from hermes_cli._subprocess_compat import windows_hide_flags
 from tools.environments.local_env_policy import (  # noqa: F401 — _HERMES_PROVIDER_ENV_BLOCKLIST stays importable from here
     _ALWAYS_STRIP_KEYS, _HERMES_PROVIDER_ENV_BLOCKLIST, _HERMES_PROVIDER_ENV_FORCE_PREFIX,
-    _is_hermes_internal_secret, _is_provider_env_blocklisted, _is_terminal_first_party_env,
+    _buzz_terminal_context_active, _is_hermes_internal_secret, _is_provider_env_blocklisted,
+    _is_terminal_first_party_env,
     _matches_terminal_first_party_prefix, _plugin_terminal_env_strip_keys, strip_profile_gate_env)
 from tools.environments.local_pythonpath import (
     _build_hermes_repo_root_aliases, _strip_hermes_owned_pythonpath_and_runtime_markers)
@@ -306,9 +307,24 @@ def _scrubbed_env(parts, plugin_strip: frozenset, fix_path) -> dict:
 
 def _sanitize_subprocess_env(base_env: dict | None, extra_env: dict | None = None) -> dict:
     """Filter Hermes-managed secrets from a subprocess environment (background/PTY
-    spawn path, search workers, computer-use driver, user-script runners)."""
-    return _scrubbed_env([(base_env or {}, False), (extra_env or {}, True)],
-                         _plugin_terminal_env_strip_keys(), lambda p: p)
+    spawn path, search workers, computer-use driver, user-script runners).
+
+    F105 round 4 (Refs #5800): a routed Buzz turn follows own-signer-or-nothing
+    here too - the background/PTY spawn path (``ProcessRegistry._spawn_env``,
+    both pipe and PTY children) previously forwarded the active Buzz env, so a
+    routed multiplexed turn leaked the launch signer's material into background
+    children. Inherited signer names strip first (any casing), in every
+    context, and only the served profile's own secret-scope material is
+    overlaid (Buzz context only, fail closed). A genuine single-profile launch
+    turn keeps the legacy carve-out exactly as before."""
+    out = _scrubbed_env([(base_env or {}, False), (extra_env or {}, True)],
+                        _plugin_terminal_env_strip_keys(), lambda p: p)
+    if _turn_serves_routed_profile():
+        _strip_inherited_buzz_signer(out)
+        served = _served_buzz_key_overrides()
+        if served:
+            out.update(served)
+    return out
 
 
 def hermes_subprocess_env(
@@ -659,13 +675,196 @@ def _path_env_key(run_env: dict) -> str | None:
     return next((k for k in run_env if k.upper() == "PATH"), None) if _IS_WINDOWS else "PATH"
 
 
+# F105 guard (Refs #5800): Buzz signing identity for terminal children of a SERVED
+# profile. Under a multiplexed gateway ``os.environ`` is the LAUNCH profile's, so the
+# terminal carve-out (``_is_terminal_first_party_env``) can only forward the launch
+# profile's ``BUZZ_*`` - a secondary profile's terminal either gets nothing (``buzz``
+# fails with ``BUZZ_PRIVATE_KEY is required``) or, worse, the launch profile's key (a
+# cross-profile signer). For a routed turn the rule is: the served profile's OWN signer
+# material or nothing, never inherited material. "Routed" is the canonical
+# ``serves_routed_profile`` predicate - true for every multiplexed turn, the launch
+# profile's own included - and ANY failure resolving it counts as routed, so inherited
+# signer names are stripped FIRST, unconditionally, in every context: a missing bound
+# scope, or an exception reading its home, fails closed instead of forwarding the
+# launch key. Only in a Buzz context is the turn's own scope material overlaid
+# (``_served_buzz_key_overrides``): the key-file path when the profile defines one (a
+# path in the child env never exposes key bytes to shell traces or session logs), else
+# the profile's own raw key (its correct signer; the launch profile's raw key is still
+# dropped). With no discoverable served target the turn's own BOUND scope still
+# supplies the overlay (the launch profile's own multiplexed turn keeps its key file
+# that way); with neither bound scope nor target the child gets nothing and the CLI
+# reports its own missing-key error instead of a foreign signer. Name matching is
+# case-insensitive throughout (``_SERVED_BUZZ_KEY_FOLDED``): on Windows the env block is
+# case-insensitive so a lowercase-stored name IS the credential, and the first-party
+# carve-out already folds the same way. Only the four signer names are fenced:
+# ``BUZZ_RELAY_URL`` and other ``BUZZ_*`` routing/settings names keep the legacy
+# carve-out - they are not signing identity and the served child's relay routing is out
+# of scope. A genuine single-profile launch turn (no multiplexing, no override, no
+# foreign scope) keeps the legacy merged-env carve-out exactly as before. Provenance
+# records the profile NAME only, never the home path or key values.
+# Round 4: the same rule covers the background/PTY spawn path
+# (``_sanitize_subprocess_env``, consumed by ``ProcessRegistry._spawn_env`` for both
+# pipe and PTY children) - it previously forwarded the active Buzz env.
+# Marker: citadel-served-buzz-key-f105.
+_SERVED_BUZZ_KEY_NAMES = ("BUZZ_PRIVATE_KEY_FILE", "BUZZ_PRIVATE_KEY",
+                          "BUZZ_AUTH_TAG_FILE", "BUZZ_AUTH_TAG")
+_SERVED_BUZZ_KEY_FOLDED = frozenset(name.upper() for name in _SERVED_BUZZ_KEY_NAMES)
+
+
+def _routed_served_home() -> str | None:
+    """Served-home target when this turn acts for a routed profile, else None.
+
+    Context-independent: a ``HERMES_HOME`` override naming another home (multiplexed
+    gateway, Desktop/dashboard ``?profile=`` backend, per-profile cron ticker) or a
+    bound secret scope stamped with a foreign home (kanban spawn-env builds that skip
+    the override). The launch profile's own turn — no override, scope home is its own
+    or unbound — returns None and keeps legacy behavior. Never raises: an unreadable
+    answer is not a routed turn, and ``_make_run_env`` must never crash."""
+    try:
+        from agent.secret_scope import current_secret_scope_home
+        from hermes_constants import get_hermes_home_override
+        target = str(get_hermes_home_override() or current_secret_scope_home() or "")
+    except Exception:
+        return None
+    try:
+        if not target or not _is_routed_home(target):
+            return None
+    except Exception:
+        return None
+    return target
+
+
+def _strip_inherited_buzz_signer(env: dict) -> None:
+    """Drop inherited Buzz signer material from *env* in place, any casing.
+
+    The launch profile's key reaches ``os.environ`` from outside its ``.env``
+    (systemd/Compose/shell injection), where ``strip_launch_profile_env`` cannot see
+    it — so this runs on the merged env right before the secret scrub, ahead of the
+    context-gated carve-out that would otherwise forward it."""
+    for key in [k for k in env if isinstance(k, str) and k.upper() in _SERVED_BUZZ_KEY_FOLDED]:
+        del env[key]
+
+
+def _turn_serves_routed_profile() -> bool:
+    """Canonical routed-task predicate for the F105 guard; fails closed.
+
+    ``agent.secret_scope.serves_routed_profile`` is True for every turn under a
+    multiplexed gateway - including the launch profile's own turn - and, away from
+    multiplexing, when an override or a foreign-stamped scope names another home.
+    ANY failure resolving it (unimportable helpers, a raising read) counts as routed:
+    stripping inherited signer material is always the safe direction. The overlay
+    below still adds served material only when a target actually resolves, so a
+    genuine single-profile launch turn keeps the legacy carve-out.
+    """
+    try:
+        from agent.secret_scope import serves_routed_profile
+        return bool(serves_routed_profile())
+    except Exception:
+        return True
+
+
+def _served_home_marker(home: str | None) -> str:
+    """Non-identifying log marker for a served home: the profile name.
+
+    The full home path names the operator's checkout and must never reach logs
+    (round-3 review on #5965); the final path component is the profile name,
+    which is all a provenance record needs.
+    """
+    name = Path(str(home or "")).name
+    return name or "unknown-profile"
+
+
+def _served_buzz_key_overrides() -> dict[str, str] | None:
+    """Turn's own Buzz key material for its terminal children, or None.
+
+    None keeps the legacy merged-env carve-out: not a Buzz context, or genuinely
+    not a routed turn (``_turn_serves_routed_profile``). Otherwise returns the
+    mapping to overlay - possibly empty, which still strips: with no usable scope
+    the child gets nothing and fails closed with the CLI's own missing-key error
+    instead of a foreign signer. A routed turn whose served target does not resolve
+    (no override, no foreign-stamped scope, a raising scope read) still falls back
+    to its own BOUND scope when one is usable - that is how the launch profile's
+    own multiplexed turn keeps its key file; anything else yields ``{}``: strip,
+    no overlay, no terminal-spawn crash.
+    """
+    if not _buzz_terminal_context_active():
+        return None
+    if not _turn_serves_routed_profile():
+        return None
+    marker = "unknown-profile"
+    try:
+        target = _routed_served_home()
+    except Exception:
+        target = None
+    try:
+        from agent.secret_scope import (
+            build_profile_secret_scope, current_secret_scope, current_secret_scope_home)
+        bound = current_secret_scope()
+        try:
+            bound_home = current_secret_scope_home()
+        except Exception:
+            bound = None
+            bound_home = None
+        if target is not None:
+            if bound is not None and bound_home == target:
+                scope = bound
+                origin = "bound scope"
+            else:
+                scope = build_profile_secret_scope(Path(target))
+                origin = "built scope"
+            marker = _served_home_marker(target)
+        elif (bound is not None and hasattr(bound, "get")
+                and (not bound_home or not _is_routed_home(bound_home))):
+            scope = bound
+            origin = "bound scope"
+            marker = _served_home_marker(bound_home) if bound_home else "unstamped scope"
+        else:
+            logger.debug("served Buzz key: no served target and no usable bound scope; failing closed")
+            return {}
+        if scope is None or not hasattr(scope, "get"):
+            raise TypeError(f"unusable profile secret scope for {marker}")
+        key_file = str(scope.get("BUZZ_PRIVATE_KEY_FILE") or "").strip()
+        raw_key = str(scope.get("BUZZ_PRIVATE_KEY") or "").strip()
+        auth_file = str(scope.get("BUZZ_AUTH_TAG_FILE") or "").strip()
+        auth_tag = str(scope.get("BUZZ_AUTH_TAG") or "").strip()
+    except Exception as exc:
+        logger.debug("served Buzz key scope unusable for profile %s (%s); failing closed",
+                     marker, type(exc).__name__)
+        return {}
+    overrides: dict[str, str] = {}
+    if key_file:
+        overrides["BUZZ_PRIVATE_KEY_FILE"] = key_file
+    elif raw_key:
+        overrides["BUZZ_PRIVATE_KEY"] = raw_key
+    if auth_file:
+        overrides["BUZZ_AUTH_TAG_FILE"] = auth_file
+    elif auth_tag:
+        overrides["BUZZ_AUTH_TAG"] = auth_tag
+    kinds = "+".join(sorted(overrides)) if overrides else "none"
+    logger.debug("served Buzz key overlay for profile %s from %s: %s", marker, origin, kinds)
+    return overrides
 def _make_run_env(env: dict) -> dict:
     """Build a run environment with a sane PATH and provider-var stripping. The process env is
     the LAUNCH profile's; under a routed home override its ``.env`` residue is dropped first
     (``strip_launch_profile_env``, a no-op for the launch profile) so the backend's own ``env``
-    and the served profile's declared passthrough names are what the child sees."""
-    return _scrubbed_env([(dict(strip_launch_profile_env(os.environ.copy()) | env), True)], frozenset(),
-                         lambda p: _prepend_git_bash_dirs(_append_missing_sane_path_entries(p)))
+    and the served profile's declared passthrough names are what the child sees. On a
+    routed turn (``_turn_serves_routed_profile`` - true for every multiplexed turn)
+    inherited Buzz signer material is stripped first, in every context - own signer or
+    nothing, never inherited - and only in a Buzz context is the turn's own
+    secret-scope material overlaid (``_served_buzz_key_overrides``): the launch
+    profile's key never reaches the secondary's terminal, and vice versa. A routed
+    turn with no discoverable served target still strips; only a genuine
+    single-profile launch turn keeps the legacy carve-out."""
+    merged = dict(strip_launch_profile_env(os.environ.copy()) | env)
+    served = None
+    if _turn_serves_routed_profile():
+        _strip_inherited_buzz_signer(merged)
+        served = _served_buzz_key_overrides()
+    out = _scrubbed_env([(merged, True)], frozenset(),
+                        lambda p: _prepend_git_bash_dirs(_append_missing_sane_path_entries(p)))
+    if served:
+        out.update(served)
+    return out
 
 
 # --- Hermes venv / repo-root detection (module-level, computed once) ---
@@ -837,14 +1036,23 @@ class LocalEnvironment(BaseEnvironment):
 
     def _additional_profile_scoped_passthrough_names(self) -> tuple[str, ...]:
         """First-party ``BUZZ_*`` names present in the env, excluded from the shared
-        session snapshot. env_passthrough can never list them (it refuses blocklisted
-        names), so under a multiplexed gateway profile A's BUZZ_PRIVATE_KEY would land
-        in the snapshot and be sourced by profile B. Prefix-only and monotonic on
-        purpose: conservative even when the context-gated carve-out is inactive."""
+        session snapshot — PLUS the four Buzz signer names unconditionally (upper and
+        lower spellings). Served-scope key material reaches the shell ONLY via the
+        Popen env (``_served_buzz_key_overrides``), never via ``os.environ`` or the
+        backend's ``env``, so a presence-gated exclusion misses it: the end-of-command
+        re-dump persists the key into the snapshot file and the next profile sources
+        it (F105 round 2). env_passthrough can never list signer names (it refuses the
+        whole first-party prefix), so under a multiplexed gateway profile A's
+        BUZZ_PRIVATE_KEY would land in the snapshot and be sourced by profile B.
+        Prefix-only and monotonic on purpose: conservative even when the
+        context-gated carve-out is inactive."""
         merged = dict(os.environ | self.env)
-        return tuple(sorted(
+        names = {
             name for name in merged
-            if isinstance(name, str) and _matches_terminal_first_party_prefix(name)))
+            if isinstance(name, str) and _matches_terminal_first_party_prefix(name)}
+        names.update(_SERVED_BUZZ_KEY_NAMES)
+        names.update(name.lower() for name in _SERVED_BUZZ_KEY_NAMES)
+        return tuple(sorted(names))
 
     def __init__(self, cwd: str = "", timeout: int = 60, env: dict = None):
         super().__init__(cwd=_resolve_local_initial_cwd(cwd), timeout=timeout, env=env)

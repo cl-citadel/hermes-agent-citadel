@@ -442,7 +442,26 @@ def _probe_single_server(
     # surfacing as a retry that re-opens a second authorization against the same callback port.
     config["connect_timeout"] = connect_timeout
 
-    _ensure_mcp_loop()
+    # citadel-temporary-probe-loop-claim-v2: a temporary probe owns the shared loop from
+    # claim acquisition through shutdown -- the claim is taken BEFORE the loop is ensured,
+    # so a fast peer's _stop_mcp_loop_if_idle cannot drain the loop in the window between
+    # loop availability and claim insertion (2026-10-03 Desktop HTTP500 acquisition race).
+    # The 3-tuple key can never equal a bare or (scope, name) server key; explicit full
+    # shutdown still clears it with every other connecting claim. _ensure_mcp_loop takes
+    # _core._lock itself, so it is never called while holding that non-reentrant lock; a
+    # loop-start failure discards the claim and idle-stops before propagating.
+    from tools import mcp_tool as _core
+    _probe_claim_guard = object()
+    _probe_loop_claim = ("citadel-temporary-probe", name, id(_probe_claim_guard))
+    with _core._lock:
+        _core._server_connecting.add(_probe_loop_claim)
+    try:
+        _ensure_mcp_loop()
+    except BaseException:
+        with _core._lock:
+            _core._server_connecting.discard(_probe_loop_claim)
+        _stop_mcp_loop_if_idle()
+        raise
     tools_found: List[Tuple[str, str]] = []
 
     async def _probe():
@@ -514,6 +533,8 @@ def _probe_single_server(
     except BaseException as exc:
         raise _redact_probe_exception(exc) from None
     finally:
+        with _core._lock:
+            _core._server_connecting.discard(_probe_loop_claim)
         _stop_mcp_loop_if_idle()
     return tools_found
 

@@ -423,6 +423,24 @@ class TestTerminalIntegration:
             child_env = _scrub_child_env({var: "value", "PATH": "/usr/bin"})
             assert var not in child_env
 
+    def test_passthrough_refuses_buzz_signer_file_names(self):
+        """F105 round 2 (Mika review on #5965, Refs #5800): the GHSA-rhgp-j443-p4rf
+        refusal is prefix-based, not blocklist-name-based. The signer BUZZ_*_FILE
+        paths are not provider-blocklisted, so at a14767a4 a skill could register
+        BUZZ_AUTH_TAG_FILE (the scope resolver then tunneled the served profile's
+        tag file into every scrubbed child — see the companion tunneling test in
+        test_local_env_blocklist.py). This cut fits the pin and the rescue base."""
+        for var in (
+            "BUZZ_PRIVATE_KEY_FILE",
+            "BUZZ_AUTH_TAG_FILE",
+            "buzz_private_key",
+            "Buzz_Auth_Tag_File",
+        ):
+            register_env_passthrough([var])
+            assert not is_env_passthrough(var), (
+                f"{var} should be refused passthrough registration"
+            )
+
     def test_passthrough_allows_auxiliary_non_secret_routing(self):
         """AUXILIARY_*_PROVIDER / _MODEL and GATEWAY_RELAY routing hints are not
         secrets, so a skill may still register them (they're not protected)."""

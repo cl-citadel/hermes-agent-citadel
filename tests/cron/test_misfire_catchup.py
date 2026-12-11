@@ -7,6 +7,7 @@ the job's next_run_at stays parked in the past and nothing ever runs it
 gateway housekeeping, claims and fires those jobs after a grace window.
 """
 
+import sys
 import threading
 from datetime import timedelta
 
@@ -190,3 +191,19 @@ class TestFireOverdueJobs:
         assert fire_overdue_jobs(provider) == 1
         assert provider.wait_fired()
         assert provider.fired == [job["id"]]
+
+    def test_missing_estop_guard_refuses_sweep(self, tmp_cron_dir, monkeypatch):
+        """An unavailable ESTOP guard must refuse the misfire sweep, not fail open.
+
+        Regression: the ImportError arm suppressed the missing guard and
+        continued to claim_fire/fire_claimed. The sweep must return 0 with
+        nothing claimed, fired, or re-armed.
+        """
+        job = create_job(prompt="p", schedule="every 1h")
+        _park_in_past(job["id"], minutes=30)
+        parked_at = get_job(job["id"])["next_run_at"]
+        provider = RecordingProvider()
+        monkeypatch.setitem(sys.modules, "agent.estop", None)
+        assert fire_overdue_jobs(provider) == 0
+        assert provider.fired == []
+        assert get_job(job["id"])["next_run_at"] == parked_at

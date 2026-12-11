@@ -164,8 +164,29 @@ def test_buzz_context_and_plain_process_value(child_env, monkeypatch, managed, p
     try:
         register_env_passthrough(buzz)
         assert not any(is_env_passthrough(k) for k in buzz)
-        for result in (local._make_run_env({}), local._sanitize_subprocess_env(dict(os.environ))):
-            assert {k: result.get(k) for k in buzz} == (buzz if allowed else dict.fromkeys(buzz))
+        # Round 4 (Mika review on #5965, Refs #5800): the background sanitize
+        # surface follows own-signer-or-nothing too - inherited signer names
+        # strip unconditionally on routed turns, and only the turn's own bound
+        # scope is overlaid (here: the unstamped scope's raw key plus the
+        # non-signer relay carve-out; nothing at all with no scope).
+        scrubbed = local._sanitize_subprocess_env(dict(os.environ))
+        if allowed and scope is not None:
+            assert scrubbed.get("BUZZ_PRIVATE_KEY") == "fake-scoped"
+            assert "BUZZ_AUTH_TAG" not in scrubbed
+            assert scrubbed.get("BUZZ_RELAY_URL") == "fake-relay"
+        else:
+            assert not {"BUZZ_PRIVATE_KEY_FILE", "BUZZ_PRIVATE_KEY", "BUZZ_AUTH_TAG_FILE", "BUZZ_AUTH_TAG"} & set(scrubbed)
+            assert scrubbed.get("BUZZ_RELAY_URL") == ("fake-relay" if allowed else None)
+        made = local._make_run_env({})
+        if allowed and scope is not None:
+            assert made.get("BUZZ_PRIVATE_KEY") == "fake-scoped"
+            assert "BUZZ_AUTH_TAG" not in made
+            assert made.get("BUZZ_RELAY_URL") == "fake-relay"
+        else:
+            # No usable served target: fail closed on signer names. The non-signer
+            # relay keeps the legacy context-gated carve-out by design.
+            assert not {"BUZZ_PRIVATE_KEY_FILE", "BUZZ_PRIVATE_KEY", "BUZZ_AUTH_TAG_FILE", "BUZZ_AUTH_TAG"} & set(made)
+            assert made.get("BUZZ_RELAY_URL") == ("fake-relay" if allowed else None)
         for result in (local.hermes_subprocess_env(), _scrub_child_env(os.environ)):
             assert not set(buzz) & result.keys()
     finally:
@@ -176,7 +197,9 @@ def test_buzz_context_and_plain_process_value(child_env, monkeypatch, managed, p
 
 
 @pytest.mark.platforms("linux", "macos", "windows")
-@pytest.mark.parametrize("first_platform,first_value", [("buzz", "fake-profile-a"), ("telegram", None)], ids=["buzz", "other"])
+# Round 3 (Mika review on #5965, Refs #5800): a multiplexed Buzz terminal with no
+# bound scope gets NO signer (fail closed) - the launch key no longer reaches it.
+@pytest.mark.parametrize("first_platform,first_value", [("buzz", None), ("telegram", None)], ids=["buzz", "other"])
 def test_buzz_secret_never_reaches_second_profile_via_snapshot(child_env, monkeypatch, first_platform, first_value):
     from agent import secret_scope as ss
     from gateway.session_context import _SESSION_PLATFORM
@@ -1250,3 +1273,568 @@ class TestSanePathIncludesHomebrew:
             result = _make_run_env({})
         assert result["Path"] == windows_env["Path"]
         assert "PATH" not in result
+
+
+# F105 (Refs #5800): a served profile's terminal Buzz identity comes from its OWN
+# secret scope, never the launch profile's process env. The launch profile's key file
+# and raw key live in ``os.environ``; the served profile's live in its secret scope
+# (bound per turn, or built from its home). Marker: citadel-served-buzz-key-f105.
+
+
+def _f105_homes(child_env):
+    """(launch home, served home): the fixture seeds HERMES_HOME as the process home."""
+    served_home = child_env / "hermes-served"
+    served_home.mkdir(parents=True, exist_ok=True)
+    return Path(os.environ["HERMES_HOME"]), served_home
+
+
+def _f105_launch_key_env(monkeypatch):
+    """Seed the LAUNCH profile's Buzz key material into the process env."""
+    monkeypatch.setenv("BUZZ_PRIVATE_KEY_FILE", "/launch/key-file")
+    monkeypatch.setenv("BUZZ_PRIVATE_KEY", "launch-raw-key")
+    monkeypatch.setenv("BUZZ_AUTH_TAG", "launch-raw-tag")
+
+
+def test_served_terminal_gets_only_its_own_key_file(child_env, monkeypatch):
+    """Buzz turn serving the secondary: the terminal sees the secondary's key file
+    (and auth-tag file); the launch profile's file, raw key and raw tag are gone."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    scope_token = ss.set_secret_scope(
+        {"BUZZ_PRIVATE_KEY_FILE": "/served/key-file",
+         "BUZZ_AUTH_TAG_FILE": "/served/auth-tag-file"},
+        profile_home=str(served_home))
+    try:
+        result = local._make_run_env({})
+        assert result.get("BUZZ_PRIVATE_KEY_FILE") == "/served/key-file"
+        assert result.get("BUZZ_AUTH_TAG_FILE") == "/served/auth-tag-file"
+        assert "BUZZ_PRIVATE_KEY" not in result
+        assert "BUZZ_AUTH_TAG" not in result
+    finally:
+        ss.reset_secret_scope(scope_token)
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_served_terminal_resolves_stamped_scope_without_override(child_env, monkeypatch):
+    """Same isolation when the binder skips the home override (kanban spawn-env style):
+    a scope stamped with the foreign home is still the served profile's own."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    scope_token = ss.set_secret_scope(
+        {"BUZZ_PRIVATE_KEY_FILE": "/served/key-file"}, profile_home=str(served_home))
+    try:
+        result = local._make_run_env({})
+        assert result.get("BUZZ_PRIVATE_KEY_FILE") == "/served/key-file"
+        assert "BUZZ_PRIVATE_KEY" not in result
+    finally:
+        ss.reset_secret_scope(scope_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_served_terminal_builds_scope_from_served_home(child_env, monkeypatch):
+    """Override without a bound scope (Desktop ?profile= style): the served home's
+    own .env supplies the key file; the launch file is still dropped."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    (served_home / ".env").write_text("BUZZ_PRIVATE_KEY_FILE=/served/key-file\n", encoding="utf-8")
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    try:
+        result = local._make_run_env({})
+        assert result.get("BUZZ_PRIVATE_KEY_FILE") == "/served/key-file"
+        assert "BUZZ_PRIVATE_KEY" not in result
+    finally:
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_served_terminal_prefers_key_file_over_raw_key(child_env, monkeypatch):
+    """A profile defining both sends only the key-file path: key bytes never enter
+    the child env when a path is available."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    scope_token = ss.set_secret_scope(
+        {"BUZZ_PRIVATE_KEY_FILE": "/served/key-file", "BUZZ_PRIVATE_KEY": "served-raw-key"},
+        profile_home=str(served_home))
+    try:
+        result = local._make_run_env({})
+        assert result.get("BUZZ_PRIVATE_KEY_FILE") == "/served/key-file"
+        assert "BUZZ_PRIVATE_KEY" not in result
+    finally:
+        ss.reset_secret_scope(scope_token)
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_served_terminal_falls_back_to_own_raw_key(child_env, monkeypatch):
+    """A profile with no key file (today's research .env shape) still posts as
+    ITSELF: its own raw key and tag are used, the launch profile's are dropped."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    scope_token = ss.set_secret_scope(
+        {"BUZZ_PRIVATE_KEY": "served-raw-key", "BUZZ_AUTH_TAG": "served-raw-tag"},
+        profile_home=str(served_home))
+    try:
+        result = local._make_run_env({})
+        assert "BUZZ_PRIVATE_KEY_FILE" not in result
+        assert result.get("BUZZ_PRIVATE_KEY") == "served-raw-key"
+        assert result.get("BUZZ_AUTH_TAG") == "served-raw-tag"
+    finally:
+        ss.reset_secret_scope(scope_token)
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_served_terminal_without_key_material_drops_launch_key(child_env, monkeypatch):
+    """Fail closed, not foreign-signed: a served profile with no Buzz key material
+    gets no key at all rather than the launch profile's."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    scope_token = ss.set_secret_scope({}, profile_home=str(served_home))
+    try:
+        result = local._make_run_env({})
+        assert "BUZZ_PRIVATE_KEY_FILE" not in result
+        assert "BUZZ_PRIVATE_KEY" not in result
+        assert "BUZZ_AUTH_TAG_FILE" not in result
+        assert "BUZZ_AUTH_TAG" not in result
+    finally:
+        ss.reset_secret_scope(scope_token)
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_served_terminal_unreadable_scope_fails_closed(child_env, monkeypatch):
+    """A scope build failure still drops the launch key instead of raising into
+    every terminal spawn."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    monkeypatch.setattr(ss, "build_profile_secret_scope",
+                        lambda home: (_ for _ in ()).throw(RuntimeError("boom")))
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    try:
+        result = local._make_run_env({})
+        assert "BUZZ_PRIVATE_KEY_FILE" not in result
+        assert "BUZZ_PRIVATE_KEY" not in result
+    finally:
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_launch_terminal_keeps_its_own_key_file(child_env, monkeypatch):
+    """The launch profile's own multiplexed Buzz turn keeps its key file via its own
+    BOUND scope (no override, own-stamped scope): the overlay restores the turn's own
+    material after the unconditional inherited strip, so the secondary's key can never
+    flow the other way either. Round 3 (Mika review on #5965, Refs #5800): a
+    multiplexed turn with NO scope bound is now fail-closed - see
+    test_routed_without_scope_target_fails_closed."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from tools.environments import local
+    launch_home, _ = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    scope_token = ss.set_secret_scope({"BUZZ_PRIVATE_KEY_FILE": "/launch/key-file"},
+                                      profile_home=str(launch_home))
+    try:
+        result = local._make_run_env({})
+        assert result.get("BUZZ_PRIVATE_KEY_FILE") == "/launch/key-file"
+    finally:
+        ss.reset_secret_scope(scope_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_routed_without_scope_target_fails_closed(child_env, monkeypatch):
+    """Round-3 P1 (Mika review on #5965, Refs #5800): a multiplexed Buzz turn with no
+    override and no bound scope has no discoverable served target - the old
+    ``_routed_served_home() is None`` gate skipped the strip and the launch
+    BUZZ_PRIVATE_KEY survived via the carve-out. The strip is now unconditional for
+    routed turns and, with no overlay source, the child gets no signer at all."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from tools.environments import local
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    try:
+        result = local._make_run_env({})
+        for name in _F105_ALL_SIGNER_PROBE:
+            assert name not in result, f"inherited signer material reached the child: {name}"
+    finally:
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_non_buzz_context_still_scrubs_served_key(child_env, monkeypatch):
+    """Outside a Buzz context the F105 guard is inert and the blocklist scrub is
+    intact: no scope overlay happens (the served file never appears) and the
+    blocklisted raw key/tag stay scrubbed, exactly as before the guard."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("telegram")
+    override_token = set_hermes_home_override(str(served_home))
+    scope_token = ss.set_secret_scope(
+        {"BUZZ_PRIVATE_KEY_FILE": "/served/key-file"}, profile_home=str(served_home))
+    try:
+        result = local._make_run_env({})
+        assert result.get("BUZZ_PRIVATE_KEY_FILE") != "/served/key-file"
+        assert "BUZZ_PRIVATE_KEY" not in result
+        assert "BUZZ_AUTH_TAG" not in result
+    finally:
+        ss.reset_secret_scope(scope_token)
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+# F105 round 2 (Mika review on #5965, Refs #5800): a routed Buzz terminal gets its
+# OWN signer material or nothing. Each test below fails at a14767a4.
+_F105_ALL_SIGNER_PROBE = (
+    "BUZZ_PRIVATE_KEY_FILE", "BUZZ_PRIVATE_KEY",
+    "BUZZ_AUTH_TAG_FILE", "BUZZ_AUTH_TAG",
+    "buzz_private_key_file", "buzz_private_key",
+    "buzz_auth_tag_file", "buzz_auth_tag",
+)
+
+
+def test_routed_unusable_scope_shape_fails_closed(child_env, monkeypatch):
+    """F1: a scope builder returning an unusable shape (None) is a missing scope:
+    the child gets no key and the spawn does not raise."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    monkeypatch.setattr(ss, "build_profile_secret_scope", lambda home: None)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    try:
+        result = local._make_run_env({})
+        for name in _F105_ALL_SIGNER_PROBE:
+            assert name not in result, f"inherited signer material reached the child: {name}"
+    finally:
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_routed_scope_read_error_fails_closed(child_env, monkeypatch):
+    """F1: a scope whose reads raise is unusable: fail closed, never foreign-signed,
+    never a terminal-spawn crash."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+
+    class _BoomScope(dict):
+        def get(self, *args, **kwargs):
+            raise RuntimeError("scope store unavailable")
+
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    monkeypatch.setattr(ss, "build_profile_secret_scope", lambda home: _BoomScope())
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    try:
+        result = local._make_run_env({})
+        for name in _F105_ALL_SIGNER_PROBE:
+            assert name not in result, f"inherited signer material reached the child: {name}"
+    finally:
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_snapshot_excludes_buzz_signer_names_unconditionally(child_env, monkeypatch):
+    """F2: the shared bash snapshot must exclude every Buzz signer name even when the
+    name is nowhere in the backend's visible env — served-scope key material reaches
+    the shell ONLY via the Popen env, so a presence-gated exclusion misses it, the
+    re-dump persists it, and the next profile sources it."""
+    from agent import secret_scope as ss
+    from tools.environments import local
+    ss.set_multiplex_active(True)
+    try:
+        backend = local.LocalEnvironment.__new__(local.LocalEnvironment)
+        backend.env = {}
+        backend._snapshot_passthrough_names = set()
+        names = backend._snapshot_excluded_passthrough_names()
+        for name in _F105_ALL_SIGNER_PROBE:
+            assert name in names, f"snapshot/replay boundary misses {name}"
+    finally:
+        ss.set_multiplex_active(False)
+
+
+def test_routed_terminal_drops_case_folded_signer(child_env, monkeypatch):
+    """F4: signer-name matching is case-insensitive: a foreign lowercase key in the
+    launch env must not survive into the served profile's terminal."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    monkeypatch.setenv("buzz_private_key", "foreign-lowercase-key")
+    monkeypatch.setenv("buzz_auth_tag_file", "/foreign/lowercase-tag-file")
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    scope_token = ss.set_secret_scope(
+        {"BUZZ_PRIVATE_KEY_FILE": "/served/key-file"},
+        profile_home=str(served_home))
+    try:
+        result = local._make_run_env({})
+        assert result.get("BUZZ_PRIVATE_KEY_FILE") == "/served/key-file"
+        for name in _F105_ALL_SIGNER_PROBE:
+            if name == "BUZZ_PRIVATE_KEY_FILE":
+                continue
+            assert name not in result, f"case-folded signer material survived: {name}"
+        assert "foreign-lowercase-key" not in " ".join(str(v) for v in result.values())
+    finally:
+        ss.reset_secret_scope(scope_token)
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_non_buzz_routed_child_gets_no_buzz_signer(child_env, monkeypatch):
+    """F5/F7: outside a Buzz context a routed terminal gets NO inherited Buzz signer
+    — not the raw key/tag (blocklist) and not the key-file/auth-tag-file paths
+    either. A valid served scope still yields nothing: file paths are Buzz-only."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    monkeypatch.setenv("BUZZ_PRIVATE_KEY_FILE", "/launch/key-file")
+    monkeypatch.setenv("BUZZ_AUTH_TAG_FILE", "/launch/auth-tag-file")
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("telegram")
+    override_token = set_hermes_home_override(str(served_home))
+    scope_token = ss.set_secret_scope(
+        {"BUZZ_PRIVATE_KEY_FILE": "/served/key-file",
+         "BUZZ_AUTH_TAG_FILE": "/served/auth-tag-file"},
+        profile_home=str(served_home))
+    try:
+        result = local._make_run_env({})
+        for name in _F105_ALL_SIGNER_PROBE:
+            assert name not in result, f"non-Buzz routed child inherited signer: {name}"
+    finally:
+        ss.reset_secret_scope(scope_token)
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_env_passthrough_tunnels_signer_file_without_refusal(child_env):
+    """F3 end-to-end at the scrub surface (pin-only cut: reads the bound scope via
+    scoped_passthrough_additions, which the rescue base lacks). Pre-fix the skill
+    registration of BUZZ_AUTH_TAG_FILE is accepted and the served profile's tag
+    file lands in every scrubbed child env — execute_code included. Post-fix the
+    name is refused and nothing tunnels."""
+    from agent import secret_scope as ss
+    from tools.env_passthrough import (
+        clear_env_passthrough, register_env_passthrough, scoped_passthrough_additions)
+    register_env_passthrough(["BUZZ_AUTH_TAG_FILE"])
+    scope_token = ss.set_secret_scope({"BUZZ_AUTH_TAG_FILE": "/served/auth-tag-file"})
+    try:
+        assert "BUZZ_AUTH_TAG_FILE" not in scoped_passthrough_additions(set())
+    finally:
+        ss.reset_secret_scope(scope_token)
+        clear_env_passthrough()
+
+
+def test_served_overlay_logs_provenance_without_values(child_env, monkeypatch, caplog):
+    """F7 provenance: the served overlay records WHICH profile the material came from
+    (profile name only, never the home path) and WHICH material (file vs raw), and
+    never the values."""
+    import logging
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.environments import local
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    scope_token = ss.set_secret_scope(
+        {"BUZZ_PRIVATE_KEY": "served-raw-key-probe"},
+        profile_home=str(served_home))
+    try:
+        with caplog.at_level(logging.DEBUG, logger="tools.environments.local"):
+            result = local._make_run_env({})
+        assert result.get("BUZZ_PRIVATE_KEY") == "served-raw-key-probe"
+        records = [r for r in caplog.records if "served Buzz key" in r.getMessage()]
+        assert records, "expected a provenance record for the served overlay"
+        message = records[0].getMessage()
+        assert str(served_home) not in message, "full home path must never reach logs"
+        assert served_home.name in message, "provenance keeps the profile name only"
+        assert "served-raw-key-probe" not in caplog.text
+    finally:
+        ss.reset_secret_scope(scope_token)
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_routed_scope_home_read_error_fails_closed(child_env, monkeypatch):
+    """Round-3 P1 (Mika review on #5965, Refs #5800): when reading the scope home
+    raises, the old target resolver returned None and the strip never ran, so the
+    launch key survived. A raising scope read is unresolvable - strip, no overlay,
+    no spawn crash."""
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from tools.environments import local
+    _f105_launch_key_env(monkeypatch)
+
+    def _boom():
+        raise RuntimeError("scope store unavailable")
+
+    monkeypatch.setattr(ss, "current_secret_scope_home", _boom)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    try:
+        result = local._make_run_env({})
+        for name in _F105_ALL_SIGNER_PROBE:
+            assert name not in result, f"inherited signer material reached the child: {name}"
+    finally:
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)
+
+
+def test_routed_spawn_local_children_get_only_served_signer(child_env, monkeypatch):
+    """Round-4 P1 (Mika review on #5965, Refs #5800): the background/PTY spawn path
+    (``ProcessRegistry._spawn_env`` -> ``_sanitize_subprocess_env``) forwarded the
+    active Buzz env, so a routed multiplexed Buzz turn leaked the launch signer's
+    material into background children. Both the pipe and PTY spawns through the
+    real ``spawn_local`` must see only the served profile's own material.
+    Fails at bb806b58."""
+    import sys
+    from unittest.mock import MagicMock, patch
+    from agent import secret_scope as ss
+    from gateway.session_context import _SESSION_PLATFORM
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools.process_registry import ProcessRegistry
+    _, served_home = _f105_homes(child_env)
+    _f105_launch_key_env(monkeypatch)
+    ss.set_multiplex_active(True)
+    platform_token = _SESSION_PLATFORM.set("buzz")
+    override_token = set_hermes_home_override(str(served_home))
+    scope_token = ss.set_secret_scope(
+        {"BUZZ_PRIVATE_KEY_FILE": "/served/key-file",
+         "BUZZ_AUTH_TAG_FILE": "/served/auth-tag-file"},
+        profile_home=str(served_home))
+    captured = {}
+    try:
+        if sys.platform == "win32":
+            pytest.importorskip("winpty")
+            pty_target = "winpty.PtyProcess.spawn"
+        else:
+            pytest.importorskip("ptyprocess")
+            pty_target = "ptyprocess.PtyProcess.spawn"
+        registry = ProcessRegistry()
+
+        def fake_popen(cmd, **kwargs):
+            captured["pipe_env"] = kwargs["env"]
+            proc = MagicMock()
+            proc.pid = 4321
+            proc.stdout = iter([])
+            proc.stdin = MagicMock()
+            proc.poll.return_value = None
+            return proc
+
+        def fake_pty_spawn(argv, cwd=None, env=None, dimensions=None):
+            captured["pty_env"] = env
+            proc = MagicMock()
+            proc.pid = 4321
+            return proc
+
+        with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+                patch("tools.process_registry._is_supervised_gateway_process", return_value=False), \
+                patch("subprocess.Popen", side_effect=fake_popen), \
+                patch(pty_target, side_effect=fake_pty_spawn), \
+                patch("threading.Thread", return_value=MagicMock()), \
+                patch.object(registry, "_write_checkpoint"):
+            registry.spawn_local("echo hello", cwd=str(child_env))
+            registry.spawn_local("echo hello", cwd=str(child_env), use_pty=True)
+
+        assert set(captured) == {"pipe_env", "pty_env"}
+        for label in ("pipe_env", "pty_env"):
+            env = captured[label]
+            assert env.get("BUZZ_PRIVATE_KEY_FILE") == "/served/key-file", label
+            assert env.get("BUZZ_AUTH_TAG_FILE") == "/served/auth-tag-file", label
+            for name in _F105_ALL_SIGNER_PROBE:
+                if name in ("BUZZ_PRIVATE_KEY_FILE", "BUZZ_AUTH_TAG_FILE"):
+                    continue
+                assert name not in env, f"{label}: inherited signer material reached the child: {name}"
+            values = " ".join(str(v) for v in env.values())
+            assert "launch-raw-key" not in values, label
+            assert "launch-raw-tag" not in values, label
+            assert "/launch/key-file" not in values, label
+    finally:
+        ss.reset_secret_scope(scope_token)
+        reset_hermes_home_override(override_token)
+        _SESSION_PLATFORM.reset(platform_token)
+        ss.set_multiplex_active(False)

@@ -808,3 +808,53 @@ class TestOwnerAlivePidProbe:
 
         monkeypatch.setattr(status, "_pid_exists", boom)
         assert dl._owner_alive(12345, 999) is False
+
+
+class TestDeliveredForInbound:
+    """Round 3 on #5931 (Refs #5800): the restart-replay dedupe must match the
+    inbound message's own identity, never the chat.
+
+    Real-DB tests (the module autouse fixture isolates state.db per test):
+    a delivered row bound to the same inbound consults True; a delivered row
+    bound to a different inbound in the same chat consults False (Mika's
+    round-3 negative — chat-wide matching silently dropped a real question);
+    a legacy delivered row without an inbound id consults False for any
+    inbound (fail toward replay, not toward silence); a non-delivered row
+    never consults True; an empty inbound id is False.
+    """
+
+    @staticmethod
+    def _record(oid, inbound_id=None):
+        dl.record_obligation(
+            obligation_id=oid,
+            session_key="agent:main:buzz:channel:C1",
+            platform="buzz",
+            chat_id="C1",
+            thread_id=None,
+            content="the final answer",
+            inbound_id=inbound_id,
+        )
+
+    def test_same_inbound_delivered_consults_true(self):
+        self._record("ob-1", inbound_id="m1")
+        dl.mark_delivered("ob-1")
+        assert dl.delivered_for_inbound("buzz", "C1", "m1") is True
+
+    def test_different_inbound_in_same_chat_consults_false(self):
+        self._record("ob-1", inbound_id="other-inbound")
+        dl.mark_delivered("ob-1")
+        assert dl.delivered_for_inbound("buzz", "C1", "unanswered-2") is False
+
+    def test_legacy_row_without_inbound_id_consults_false(self):
+        self._record("ob-1")
+        dl.mark_delivered("ob-1")
+        assert dl.delivered_for_inbound("buzz", "C1", "m1") is False
+
+    def test_pending_row_never_consults_true(self):
+        self._record("ob-1", inbound_id="m1")
+        assert dl.delivered_for_inbound("buzz", "C1", "m1") is False
+
+    def test_empty_inbound_id_consults_false(self):
+        self._record("ob-1", inbound_id="m1")
+        dl.mark_delivered("ob-1")
+        assert dl.delivered_for_inbound("buzz", "C1", "") is False
